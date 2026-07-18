@@ -1,0 +1,215 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Query Cache Inspector — demo</title>
+    <!-- The SAME stylesheet the real DevTools panel uses. -->
+    <link rel="stylesheet" href="../extension/panel.css" />
+    <style>
+      /* A little chrome so the demo reads as a page, not just the raw panel. */
+      body {
+        display: flex;
+        flex-direction: column;
+      }
+      .demo-banner {
+        flex: 0 0 auto;
+        padding: 8px 12px;
+        font-family: var(--qci-sans);
+        font-size: 12px;
+        background: var(--qci-panel-2);
+        border-bottom: 1px solid var(--qci-border);
+        color: var(--qci-text-dim);
+      }
+      .demo-banner strong {
+        color: var(--qci-text);
+      }
+      .demo-wrap {
+        flex: 1 1 auto;
+        min-height: 0;
+      }
+    </style>
+  </head>
+  <body>
+    <div class="demo-banner">
+      <strong>Query Cache Inspector — live demo.</strong>
+      No extension needed: this page drives a mock TanStack-style
+      <code>QueryClient</code> through the <em>exact same</em> serialization,
+      store, and renderer modules the DevTools panel uses. Watch queries flip
+      between fetching / fresh / stale / inactive and events stream below.
+    </div>
+    <div class="demo-wrap" id="app"></div>
+
+    <!--
+      NOTE: browsers block ES-module imports over file:// (origin "null").
+      Serve this folder instead:  npm run demo   →   http://localhost:4180/demo/
+    -->
+    <script type="module">
+      import { serializeCache, serializeEvent } from "../extension/js/snapshot.js";
+      import { InspectorStore } from "../extension/js/store.js";
+      import { mountInspector } from "../extension/js/render.js";
+
+      // ---- A tiny mock of TanStack Query's QueryClient / QueryCache ---------
+      // It implements only the structural surface `snapshot.ts` reads, which is
+      // the whole point: the real serializer works against it unchanged.
+      let now = Date.now();
+
+      function makeQuery(key, opts = {}) {
+        const q = {
+          queryKey: key,
+          queryHash: JSON.stringify(key),
+          state: {
+            status: opts.status ?? "success",
+            fetchStatus: opts.fetchStatus ?? "idle",
+            dataUpdatedAt: opts.dataUpdatedAt ?? now,
+            errorUpdatedAt: opts.errorUpdatedAt ?? 0,
+            data: opts.data,
+            error: opts.error,
+          },
+          _observers: opts.observers ?? 1,
+          _staleAt: opts.staleAt ?? now + 30_000,
+          isStale() {
+            return Date.now() >= this._staleAt;
+          },
+          getObserversCount() {
+            return this._observers;
+          },
+        };
+        return q;
+      }
+
+      class MockQueryCache {
+        constructor() {
+          this.queries = new Map();
+          this.listeners = new Set();
+        }
+        getAll() {
+          return [...this.queries.values()];
+        }
+        subscribe(listener) {
+          this.listeners.add(listener);
+          return () => this.listeners.delete(listener);
+        }
+        notify(type, query) {
+          for (const l of this.listeners) l({ type, query });
+        }
+        add(query) {
+          this.queries.set(query.queryHash, query);
+          this.notify("added", query);
+        }
+        remove(query) {
+          this.queries.delete(query.queryHash);
+          this.notify("removed", query);
+        }
+        touch(query, type = "updated") {
+          this.notify(type, query);
+        }
+      }
+
+      const cache = new MockQueryCache();
+      const client = { getQueryCache: () => cache };
+
+      // ---- Seed a realistic cache ------------------------------------------
+      cache.add(
+        makeQuery(["todos", "list"], {
+          data: [
+            { id: 1, title: "Design the query key factory", done: true },
+            { id: 2, title: "Wire up optimistic updates", done: false },
+            { id: 3, title: "Add invalidation on mutation", done: false },
+          ],
+          observers: 2,
+        }),
+      );
+      cache.add(
+        makeQuery(["user", 42], {
+          data: { id: 42, name: "Ada Lovelace", role: "admin" },
+          observers: 1,
+        }),
+      );
+      cache.add(
+        makeQuery(["projects", { team: "core", archived: false }], {
+          data: { total: 12, page: 1 },
+          observers: 1,
+          staleAt: now - 1000, // already stale
+        }),
+      );
+      cache.add(
+        makeQuery(["notifications"], {
+          status: "success",
+          data: { unread: 3 },
+          observers: 0, // inactive: cached but nothing mounted
+          staleAt: now - 5000,
+        }),
+      );
+
+      // ---- Drive the shared store ------------------------------------------
+      const store = new InspectorStore();
+      mountInspector(document.getElementById("app"), store, {
+        docsUrl:
+          "https://www.frontendcache.com/state-architecture-cache-fundamentals/",
+        onRefresh: () => store.ingestSnapshot(serializeCache(client)),
+        onClearEvents: () => store.clearEvents(),
+      });
+
+      let eventId = 0;
+      // Push the initial snapshot, then keep it exact as events arrive — mirrors
+      // exactly what page-script.ts does inside the real extension.
+      store.ingestSnapshot(serializeCache(client));
+      cache.subscribe((notify) => {
+        store.ingestEvent(serializeEvent(notify, ++eventId));
+        store.ingestSnapshot(serializeCache(client));
+      });
+
+      // ---- Simulate a live app ---------------------------------------------
+      const todos = cache.queries.get(JSON.stringify(["todos", "list"]));
+      const user = cache.queries.get(JSON.stringify(["user", 42]));
+
+      let tick = 0;
+      setInterval(() => {
+        tick += 1;
+        now = Date.now();
+
+        if (tick % 6 === 1) {
+          // A background refetch begins on the todos list.
+          todos.state.fetchStatus = "fetching";
+          cache.touch(todos, "updated");
+        } else if (tick % 6 === 2) {
+          // …and completes: fresh data, staleTime reset.
+          todos.state.fetchStatus = "idle";
+          todos.state.dataUpdatedAt = now;
+          todos._staleAt = now + 15_000;
+          cache.touch(todos, "updated");
+        } else if (tick % 6 === 3) {
+          // A mutation invalidates the user query (marks it stale).
+          user._staleAt = now - 1;
+          cache.touch(user, "updated");
+        } else if (tick % 6 === 4) {
+          // A transient search query is added…
+          const search = makeQuery(["search", { q: "cache" }], {
+            status: "pending",
+            fetchStatus: "fetching",
+            observers: 1,
+            dataUpdatedAt: 0,
+          });
+          cache.add(search);
+          setTimeout(() => {
+            search.state.status = "success";
+            search.state.fetchStatus = "idle";
+            search.state.data = { hits: 4 };
+            search.state.dataUpdatedAt = Date.now();
+            cache.touch(search, "updated");
+          }, 1200);
+        } else if (tick % 6 === 5) {
+          // …then garbage-collected.
+          const hash = JSON.stringify(["search", { q: "cache" }]);
+          const search = cache.queries.get(hash);
+          if (search) cache.remove(search);
+        } else {
+          // An observer mounts/unmounts on the user query.
+          user._observers = user._observers === 0 ? 1 : 0;
+          cache.touch(user, user._observers ? "observerAdded" : "observerRemoved");
+        }
+      }, 1600);
+    </script>
+  </body>
+</html>
